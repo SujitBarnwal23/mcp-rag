@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -22,6 +24,12 @@ from mcp_rag.ingestion.utils import (
 )
 from mcp_rag.metrics import IngestionMetrics
 from mcp_rag.vision.gemini_vision import GeminiVisionClient
+
+logger = logging.getLogger("mcp_rag.ingestion")
+
+# ── Suppress noisy third-party debug logs ───────────────────
+logging.getLogger("PIL").setLevel(logging.WARNING)
+logging.getLogger("PIL.PngImagePlugin").setLevel(logging.WARNING)
 
 
 @dataclass(slots=True)
@@ -47,6 +55,7 @@ class DocumentIngestionPipeline:
         self._small_image_seen: set[str] = set()
         self._ocr_semaphore = asyncio.Semaphore(self.config.ocr_concurrency)
         self._vision_semaphore = asyncio.Semaphore(self.config.vision_concurrency)
+        self._page_semaphore = asyncio.Semaphore(self.config.page_concurrency)
 
     async def ingest_document(
         self,
@@ -54,64 +63,41 @@ class DocumentIngestionPipeline:
         stream_callback: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> IngestionResult:
         started = time.perf_counter()
-        assembled_pages: list[str] = []
+        assembled_pages: list[tuple[int, str]] = []
 
-        for page in self.parser.iter_pages(file_path):
-            self.metrics.pages_total += 1
-            
-            try:
-                page_skeleton, page_tokens, tasks = await self._build_page_skeleton_and_tasks(page)
-                await self._emit(
-                    stream_callback,
-                    {
-                        "event": "page_skeleton",
-                        "page": page.page_number,
-                        "markdown": page_skeleton,
-                        "metrics": self.metrics.to_dict(),
-                    },
-                )
+        for batch in self.parser.iter_page_batches(file_path):
+            # ── Process all pages in this batch concurrently ──
+            page_coros = [
+                self._process_single_page(page, stream_callback)
+                for page in batch
+            ]
+            results = await asyncio.gather(*page_coros, return_exceptions=True)
 
-                if tasks:
-                    replacements = await asyncio.gather(*tasks, return_exceptions=True)
-                    for replacement in replacements:
-                        if isinstance(replacement, Exception):
-                            continue
-                        if replacement is None:
-                            continue
-                        page_tokens[replacement.token] = replacement.markdown
+            for page, result in zip(batch, results):
+                if isinstance(result, Exception):
+                    self.metrics.pages_failed += 1
+                    error_md = (
+                        f"## Page {page.page_number}\n\n"
+                        f"_Page processing failed: {type(result).__name__}: {result}_\n"
+                    )
+                    assembled_pages.append((page.page_number, error_md))
+                    await self._emit(
+                        stream_callback,
+                        {
+                            "event": "page_error",
+                            "page": page.page_number,
+                            "error": str(result),
+                            "metrics": self.metrics.to_dict(),
+                        },
+                    )
+                else:
+                    assembled_pages.append((page.page_number, result))
 
-                final_page = page_skeleton
-                for token, markdown in page_tokens.items():
-                    final_page = final_page.replace(token, markdown)
-
-                assembled_pages.append(final_page)
-                self.metrics.pages_processed += 1
-
-                await self._emit(
-                    stream_callback,
-                    {
-                        "event": "page_complete",
-                        "page": page.page_number,
-                        "markdown": final_page,
-                        "metrics": self.metrics.to_dict(),
-                    },
-                )
-            except Exception as e:
-                self.metrics.pages_failed += 1
-                error_page = f"## Page {page.page_number}\n\n_Page processing failed: {type(e).__name__}_\n"
-                assembled_pages.append(error_page)
-                await self._emit(
-                    stream_callback,
-                    {
-                        "event": "page_error",
-                        "page": page.page_number,
-                        "error": str(e),
-                        "metrics": self.metrics.to_dict(),
-                    },
-                )
+        # Sort by page number (parallel processing may reorder)
+        assembled_pages.sort(key=lambda x: x[0])
 
         self.metrics.processing_time_ms = int((time.perf_counter() - started) * 1000)
-        final_markdown = join_markdown_sections(assembled_pages)
+        final_markdown = join_markdown_sections([md for _, md in assembled_pages])
 
         # ── Save to temp folder ──────────────────────────────────
         source_copy_path, markdown_file_path = self._save_to_output_dir(
@@ -135,6 +121,52 @@ class DocumentIngestionPipeline:
             markdown_file_path=markdown_file_path,
         )
 
+    async def _process_single_page(
+        self,
+        page: PageContent,
+        stream_callback: Callable[[dict[str, Any]], Awaitable[None]] | None,
+    ) -> str:
+        """Process a single page.  Designed to run concurrently via asyncio.gather."""
+        async with self._page_semaphore:
+            self.metrics.pages_total += 1
+
+            page_skeleton, page_tokens, tasks = await self._build_page_skeleton_and_tasks(page)
+            await self._emit(
+                stream_callback,
+                {
+                    "event": "page_skeleton",
+                    "page": page.page_number,
+                    "markdown": page_skeleton,
+                    "metrics": self.metrics.to_dict(),
+                },
+            )
+
+            if tasks:
+                replacements = await asyncio.gather(*tasks, return_exceptions=True)
+                for replacement in replacements:
+                    if isinstance(replacement, Exception):
+                        continue
+                    if replacement is None:
+                        continue
+                    page_tokens[replacement.token] = replacement.markdown
+
+            final_page = page_skeleton
+            for token, markdown in page_tokens.items():
+                final_page = final_page.replace(token, markdown)
+
+            self.metrics.pages_processed += 1
+
+            await self._emit(
+                stream_callback,
+                {
+                    "event": "page_complete",
+                    "page": page.page_number,
+                    "markdown": final_page,
+                    "metrics": self.metrics.to_dict(),
+                },
+            )
+            return final_page
+
     async def _build_page_skeleton_and_tasks(
         self,
         page: PageContent,
@@ -145,8 +177,6 @@ class DocumentIngestionPipeline:
 
         page_image_bytes = page.page_image_supplier() if page.page_image_supplier else b""
         
-        import logging
-        logger = logging.getLogger("mcp_rag.ingestion")
         logger.debug(f"Page {page.page_number}: text_blocks={len(page.text_blocks)}, has_image={len(page_image_bytes) > 0}, image_bytes={len(page_image_bytes)}")
 
         # Track if we found any content
@@ -270,17 +300,29 @@ class DocumentIngestionPipeline:
         page_image_bytes: bytes,
     ) -> _Replacement | None:
         """
-        Fallback for fully scanned pages where Docling extracted no text blocks.
-        Strategy: vision-first (preserves tables), OCR fallback.
+        Fallback for scanned pages with no Docling text blocks.
+        Strategy: OCR first (fast + reliable), then vision only when tables detected.
         """
-        import logging
-        logger = logging.getLogger("mcp_rag.ingestion")
-
         if not page_image_bytes:
             return _Replacement(token=token, markdown="_Empty scanned page - no image data available._")
 
-        # ── 1. Vision-based structured extraction (preserves table layout) ──
-        if self.config.use_vision_for_scanned_pages:
+        # ── 1. Always run OCR first (fast, reliable) ─────────────────────
+        ocr_text = ""
+        try:
+            async with self._ocr_semaphore:
+                result = await self.ocr_engine.run_on_cropped_region(page_image_bytes)
+                self.metrics.ocr_blocks += 1
+            ocr_text = result.text.strip()
+        except Exception as e:
+            self.metrics.ocr_errors += 1
+            logger.warning(f"Page {page_number}: OCR failed ({type(e).__name__}: {e})")
+
+        # ── 2. Selective vision: only if OCR output suggests tables exist ──
+        if (
+            self.config.use_vision_for_scanned_pages
+            and ocr_text
+            and self._text_likely_has_table(ocr_text)
+        ):
             try:
                 async with self._vision_semaphore:
                     structured_md = await asyncio.to_thread(
@@ -290,27 +332,52 @@ class DocumentIngestionPipeline:
                     self.metrics.vision_calls += 1
 
                 if structured_md.strip():
-                    logger.info(f"Page {page_number}: vision structured extraction OK ({len(structured_md)} chars)")
+                    logger.info(
+                        f"Page {page_number}: vision structured extraction OK "
+                        f"({len(structured_md)} chars)"
+                    )
                     return _Replacement(token=token, markdown=structured_md.strip())
             except Exception as exc:
                 self.metrics.vision_errors += 1
                 logger.warning(
-                    f"Page {page_number}: vision extraction failed ({type(exc).__name__}), falling back to OCR"
+                    f"Page {page_number}: vision failed "
+                    f"({type(exc).__name__}: {exc}), using OCR text"
                 )
 
-        # ── 2. OCR fallback ──────────────────────────────────────────────────
-        try:
-            async with self._ocr_semaphore:
-                result = await self.ocr_engine.run_on_cropped_region(page_image_bytes)
-                self.metrics.ocr_blocks += 1
+        # ── 3. Return OCR text ──────────────────────────────────────────
+        if ocr_text:
+            return _Replacement(token=token, markdown=ocr_text)
+        return _Replacement(
+            token=token,
+            markdown="_Scanned page - no text extracted._",
+        )
 
-            if result.text.strip():
-                return _Replacement(token=token, markdown=result.text.strip())
-            else:
-                return _Replacement(token=token, markdown="_Scanned page - OCR returned no text._")
-        except Exception as e:
-            self.metrics.ocr_errors += 1
-            return _Replacement(token=token, markdown=f"_Scanned page - OCR failed: {type(e).__name__}_")
+    @staticmethod
+    def _text_likely_has_table(text: str) -> bool:
+        """Heuristic: detect if OCR text likely contains tabular data."""
+        lines = [l for l in text.splitlines() if l.strip()]
+        if len(lines) < 3:
+            return False
+
+        # Lines with 3+ distinct number groups (financial tables)
+        numeric_lines = sum(
+            1 for line in lines
+            if len(re.findall(r"[\d,]+\.?\d*", line)) >= 3
+        )
+        if numeric_lines >= 3:
+            return True
+
+        # Tab-separated or pipe-separated content
+        delimited = sum(1 for l in lines if l.count("\t") >= 2 or l.count("|") >= 2)
+        if delimited >= 3:
+            return True
+
+        # Consistent multi-space separation (column alignment)
+        spaced = sum(1 for l in lines if len(re.findall(r" {3,}", l)) >= 2)
+        if spaced >= 5:
+            return True
+
+        return False
 
     async def _resolve_table_from_image(
         self,
@@ -319,9 +386,6 @@ class DocumentIngestionPipeline:
         page: PageContent,
         page_image_bytes: bytes,
     ) -> _Replacement | None:
-        import logging
-        logger = logging.getLogger("mcp_rag.ingestion")
-
         table_image = table.image_bytes
         if not table_image and table.bbox and page_image_bytes:
             table_image = crop_image_region(page_image_bytes, table.bbox, page.width, page.height)
@@ -459,10 +523,6 @@ class DocumentIngestionPipeline:
         self, source_file_path: str, markdown: str
     ) -> tuple[str | None, str | None]:
         """Copy the source file and write the .md output to a timestamped temp sub-folder."""
-        import logging
-
-        logger = logging.getLogger("mcp_rag.ingestion")
-
         try:
             source = Path(source_file_path)
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")

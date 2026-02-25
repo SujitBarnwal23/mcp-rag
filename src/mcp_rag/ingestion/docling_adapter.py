@@ -28,10 +28,17 @@ class DoclingAdapter:
         self._pdf_document = None
         self._pdf_path: str | None = None
         self._config = config or IngestionConfig()
+        self._converter = None  # cached across chunks to avoid re-loading models
 
-    # ── public entry point ────────────────────────────────────
+    # ── public entry points ────────────────────────────────────
 
     def iter_pages(self, file_path: str) -> Iterable[PageContent]:
+        """Yield pages one-by-one (backward-compatible)."""
+        for batch in self.iter_page_batches(file_path):
+            yield from batch
+
+    def iter_page_batches(self, file_path: str) -> Iterable[list[PageContent]]:
+        """Yield page batches (one per chunk) for parallel page processing."""
         path = Path(file_path)
         ext = path.suffix.lower()
         if ext not in self.SUPPORTED_EXTENSIONS:
@@ -39,21 +46,19 @@ class DoclingAdapter:
 
         if ext == ".txt":
             text = path.read_text(encoding="utf-8", errors="replace")
-            yield PageContent(
+            yield [PageContent(
                 page_number=1,
                 width=1000.0,
                 height=1000.0,
                 text_blocks=[TextBlock(block_id="txt-1", text=text, confidence=1.0, provenance="txt")],
-            )
+            )]
             return
 
-        # Store PDF path for page rendering if needed
         if ext == ".pdf":
             self._pdf_path = str(path)
 
         try:
-            for page in self._iter_docling_pages(path):
-                yield page
+            yield from self._iter_docling_batches(path)
         finally:
             if self._pdf_document is not None:
                 try:
@@ -66,7 +71,10 @@ class DoclingAdapter:
     # ── Docling conversion (chunked for memory safety) ────────
 
     def _build_converter(self):
-        """Build a memory-optimised DocumentConverter."""
+        """Build or return a cached, memory-optimised DocumentConverter."""
+        if self._converter is not None:
+            return self._converter
+
         from docling.datamodel.base_models import InputFormat
         from docling.datamodel.pipeline_options import PdfPipelineOptions
         from docling.document_converter import DocumentConverter, PdfFormatOption
@@ -96,9 +104,11 @@ class DoclingAdapter:
                 ),
             },
         )
+        self._converter = converter
+        logger.info("Docling DocumentConverter initialised (cached for reuse)")
         return converter
 
-    def _iter_docling_pages(self, path: Path) -> Iterable[PageContent]:
+    def _iter_docling_batches(self, path: Path) -> Iterable[list[PageContent]]:
         try:
             from docling.document_converter import DocumentConverter
         except ImportError as exc:
@@ -115,10 +125,10 @@ class DoclingAdapter:
             logger.info(
                 f"Large PDF ({total} pages) — processing in chunks of {chunk}"
             )
-            yield from self._iter_chunked_pdf(path, total, chunk)
+            yield from self._iter_chunked_batches(path, total, chunk)
             return
 
-        # Small docs / non-PDFs: single pass
+        # Small docs / non-PDFs: single batch
         converter = self._build_converter()
         converted = converter.convert(str(path))
         document = getattr(converted, "document", converted)
@@ -127,20 +137,20 @@ class DoclingAdapter:
         if pages is None:
             pages = self._extract_pages_from_dict(document)
 
-        for index, raw_page in enumerate(pages, start=1):
-            yield self._normalize_page(raw_page, index)
+        yield [
+            self._normalize_page(raw_page, index)
+            for index, raw_page in enumerate(pages, start=1)
+        ]
 
-    def _iter_chunked_pdf(
+    def _iter_chunked_batches(
         self, path: Path, total_pages: int, chunk_size: int
-    ) -> Iterable[PageContent]:
-        """Convert a large PDF in page-range chunks to cap peak memory."""
-        global_page_index = 0
-
+    ) -> Iterable[list[PageContent]]:
+        """Convert a large PDF in page-range chunks, yielding batches for parallel processing."""
         for start in range(1, total_pages + 1, chunk_size):
             end = min(start + chunk_size - 1, total_pages)
             logger.info(f"Processing pages {start}–{end} of {total_pages}")
 
-            converter = self._build_converter()
+            converter = self._build_converter()          # cached — no model reload
             try:
                 converted = converter.convert(
                     str(path),
@@ -150,15 +160,12 @@ class DoclingAdapter:
                 logger.error(
                     f"Chunk pages {start}–{end} failed: {type(exc).__name__}: {exc}"
                 )
-                # Yield error placeholders so metrics track failures
-                for pn in range(start, end + 1):
-                    global_page_index += 1
-                    yield PageContent(
-                        page_number=pn,
-                        width=1000.0,
-                        height=1000.0,
-                        text_blocks=[],
+                yield [
+                    PageContent(
+                        page_number=pn, width=1000.0, height=1000.0, text_blocks=[],
                     )
+                    for pn in range(start, end + 1)
+                ]
                 continue
 
             document = getattr(converted, "document", converted)
@@ -166,13 +173,14 @@ class DoclingAdapter:
             if pages is None:
                 pages = self._extract_pages_from_dict(document)
 
-            for idx, raw_page in enumerate(pages):
-                global_page_index += 1
-                actual_page_num = start + idx
-                yield self._normalize_page(raw_page, actual_page_num)
+            batch = [
+                self._normalize_page(raw_page, start + idx)
+                for idx, raw_page in enumerate(pages)
+            ]
+            yield batch
 
-            # Free Docling objects between chunks
-            del converted, document, pages, converter
+            # Free document data between chunks (converter stays cached)
+            del converted, document, pages
             gc.collect()
 
     def _extract_pages_from_dict(self, document: Any) -> list[dict[str, Any]]:
