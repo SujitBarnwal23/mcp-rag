@@ -1,7 +1,7 @@
 # mcp-rag
 
 Production-oriented document ingestion to RAG-ready Markdown with dual interfaces: **MCP Protocol** and **REST API**.
-<!-- verified git identity -->
+
 
 This repository includes:
 - A reusable `GeminiClient` (`gemini_client.py`) for text-only Gemini REST usage.
