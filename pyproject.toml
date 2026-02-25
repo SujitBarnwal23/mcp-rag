@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-rag"
+version = "0.1.0"
+description = "FastMCP document ingestion to RAG-ready markdown"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "fastmcp>=2.0.0",
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.30.0",
+  "pydantic>=2.9.0",
+  "docling>=2.0.0",
+  "pillow>=10.0.0",
+  "imagehash>=4.3.1",
+  "numpy>=1.26.0",
+  "rapidocr>=2.0.0",
+  "onnxruntime>=1.18.0",
+  "python-dotenv>=1.0.1",
+  "pymupdf>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "ruff>=0.6.0",
+  "mypy>=1.11.0",
+]
+
+[project.scripts]
+mcp-rag-server = "mcp_rag.mcp.server:main"
+mcp-rag-api = "mcp_rag.api.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
