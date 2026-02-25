@@ -20,3 +20,6 @@ class IngestionConfig:
     page_chunk_size: int = 20          # pages per Docling conversion batch
     images_scale: float = 0.5          # Docling page-image scale (lower = less RAM)
     page_batch_size: int = 2           # Docling internal pages-per-stage batch
+    # ── Vision-based extraction (table & page structure) ─────
+    use_vision_for_tables: bool = True       # use Gemini to extract table markdown (preserves structure)
+    use_vision_for_scanned_pages: bool = True  # use Gemini for full-page structured markdown on scanned pages

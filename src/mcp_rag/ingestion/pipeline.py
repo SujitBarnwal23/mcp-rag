@@ -271,11 +271,34 @@ class DocumentIngestionPipeline:
     ) -> _Replacement | None:
         """
         Fallback for fully scanned pages where Docling extracted no text blocks.
-        Runs OCR on the entire page image as a last resort.
+        Strategy: vision-first (preserves tables), OCR fallback.
         """
+        import logging
+        logger = logging.getLogger("mcp_rag.ingestion")
+
         if not page_image_bytes:
             return _Replacement(token=token, markdown="_Empty scanned page - no image data available._")
 
+        # ── 1. Vision-based structured extraction (preserves table layout) ──
+        if self.config.use_vision_for_scanned_pages:
+            try:
+                async with self._vision_semaphore:
+                    structured_md = await asyncio.to_thread(
+                        self.vision_client.extract_page_structured_markdown,
+                        page_image_bytes,
+                    )
+                    self.metrics.vision_calls += 1
+
+                if structured_md.strip():
+                    logger.info(f"Page {page_number}: vision structured extraction OK ({len(structured_md)} chars)")
+                    return _Replacement(token=token, markdown=structured_md.strip())
+            except Exception as exc:
+                self.metrics.vision_errors += 1
+                logger.warning(
+                    f"Page {page_number}: vision extraction failed ({type(exc).__name__}), falling back to OCR"
+                )
+
+        # ── 2. OCR fallback ──────────────────────────────────────────────────
         try:
             async with self._ocr_semaphore:
                 result = await self.ocr_engine.run_on_cropped_region(page_image_bytes)
@@ -296,6 +319,9 @@ class DocumentIngestionPipeline:
         page: PageContent,
         page_image_bytes: bytes,
     ) -> _Replacement | None:
+        import logging
+        logger = logging.getLogger("mcp_rag.ingestion")
+
         table_image = table.image_bytes
         if not table_image and table.bbox and page_image_bytes:
             table_image = crop_image_region(page_image_bytes, table.bbox, page.width, page.height)
@@ -303,6 +329,27 @@ class DocumentIngestionPipeline:
         if not table_image:
             return _Replacement(token=token, markdown="")
 
+        # ── 1. Vision-based table extraction (preserves row/column structure) ──
+        if self.config.use_vision_for_tables:
+            try:
+                async with self._vision_semaphore:
+                    table_md = await asyncio.to_thread(
+                        self.vision_client.extract_table_markdown,
+                        table_image,
+                    )
+                    self.metrics.vision_calls += 1
+
+                if table_md.strip():
+                    self.metrics.tables_from_image += 1
+                    logger.info(f"Table {table.table_id}: vision extraction OK")
+                    return _Replacement(token=token, markdown=table_md.strip())
+            except Exception as exc:
+                self.metrics.vision_errors += 1
+                logger.warning(
+                    f"Table {table.table_id}: vision extraction failed ({type(exc).__name__}), falling back to OCR"
+                )
+
+        # ── 2. OCR fallback ──────────────────────────────────────────────────
         async with self._ocr_semaphore:
             ocr: OCRResult = await self.ocr_engine.run_on_cropped_region(table_image)
             self.metrics.ocr_blocks += 1
@@ -310,15 +357,8 @@ class DocumentIngestionPipeline:
         rows = text_to_rows(ocr.text)
         table_md = markdown_table_from_rows(rows) if rows else ""
 
-        explanation = ""
-        if table_image:
-            explanation = await self._vision_with_dedup(table_image)
-
         self.metrics.tables_from_image += 1
         body = table_md if table_md else "_Unable to fully reconstruct table from image._"
-        if explanation:
-            quoted = "\n".join(f"> {line}" for line in explanation.splitlines() if line.strip())
-            body = f"{body}\n\n{quoted}" if quoted else body
         return _Replacement(token=token, markdown=body)
 
     async def _resolve_semantic_figure(
