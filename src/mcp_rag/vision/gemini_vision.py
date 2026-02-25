@@ -25,7 +25,7 @@ class GeminiVisionClient:
         model: str = "gemini-2.5-flash",
         timeout: int = 90,
     ) -> None:
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
+        self.api_key = api_key or os.getenv("GEMINI_API_KEY", "AIzaSyCaCu-9OPiDghi1NxxcHnJYJU2bb9Xv0oE")
         if not self.api_key:
             raise ValueError("Missing API key. Set GEMINI_API_KEY or pass api_key.")
         self.model = model
