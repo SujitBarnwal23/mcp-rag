@@ -19,6 +19,13 @@ if load_dotenv:
 
 
 class GeminiVisionClient:
+    """Gemini Vision API client.
+
+    When no API key is available the client is created in *no-op* mode:
+    all public methods return an empty string immediately so the rest of
+    the pipeline can run without errors.
+    """
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -26,8 +33,7 @@ class GeminiVisionClient:
         timeout: int = 90,
     ) -> None:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not self.api_key:
-            raise ValueError("Missing API key. Set GEMINI_API_KEY or pass api_key.")
+        self.enabled = bool(self.api_key)
         self.model = model
         self.timeout = timeout
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
@@ -41,6 +47,9 @@ class GeminiVisionClient:
         max_tokens: int = 512,
     ) -> str:
         """Low-level call shared by all public methods."""
+        if not self.enabled:
+            return ""
+
         body: dict[str, Any] = {
             "contents": [
                 {

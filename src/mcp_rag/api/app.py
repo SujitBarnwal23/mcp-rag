@@ -70,7 +70,7 @@ async def ingest_document(request: DocumentIngestRequest) -> DocumentIngestRespo
             config=config,
             parser=DoclingAdapter(config=config),
             ocr_engine=SelectiveOCREngine(confidence_threshold=request.ocr_confidence_threshold),
-            vision_client=GeminiVisionClient(model=request.vision_model),
+            vision_client=GeminiVisionClient(model=request.vision_model) if config.enable_vision else None,
         )
 
         async def log_progress(event):

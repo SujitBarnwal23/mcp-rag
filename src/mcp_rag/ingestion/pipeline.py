@@ -44,12 +44,17 @@ class DocumentIngestionPipeline:
         config: IngestionConfig,
         parser: DoclingAdapter,
         ocr_engine: SelectiveOCREngine,
-        vision_client: GeminiVisionClient,
+        vision_client: GeminiVisionClient | None = None,
     ) -> None:
         self.config = config
         self.parser = parser
         self.ocr_engine = ocr_engine
         self.vision_client = vision_client
+        self._vision_enabled = (
+            config.enable_vision
+            and vision_client is not None
+            and getattr(vision_client, "enabled", False)
+        )
         self.metrics = IngestionMetrics()
         self.image_registry = ImageRegistry()
         self._small_image_seen: set[str] = set()
@@ -248,26 +253,31 @@ class DocumentIngestionPipeline:
                     )
                 )
 
-        for image in page.images:
-            self.metrics.images_total += 1
-            classification = self._classify_image(image, page, page_image_bytes)
-            if classification == "decorative":
-                self.metrics.images_decorative += 1
-                continue
+        # ── Image / figure processing (requires vision backend) ──
+        if self._vision_enabled:
+            for image in page.images:
+                self.metrics.images_total += 1
+                classification = self._classify_image(image, page, page_image_bytes)
+                if classification == "decorative":
+                    self.metrics.images_decorative += 1
+                    continue
 
-            self.metrics.images_semantic += 1
-            token = f"[FIGURE:{image.image_id}]"
-            lines.append(token)
-            tasks.append(
-                asyncio.create_task(
-                    self._resolve_semantic_figure(
-                        token=token,
-                        image=image,
-                        page=page,
-                        page_image_bytes=page_image_bytes,
+                self.metrics.images_semantic += 1
+                token = f"[FIGURE:{image.image_id}]"
+                lines.append(token)
+                tasks.append(
+                    asyncio.create_task(
+                        self._resolve_semantic_figure(
+                            token=token,
+                            image=image,
+                            page=page,
+                            page_image_bytes=page_image_bytes,
+                        )
                     )
                 )
-            )
+        else:
+            # Vision disabled – skip figures entirely (images counted but not processed)
+            self.metrics.images_total += len(page.images)
 
         return "\n\n".join(lines), replacements, tasks
 
@@ -319,7 +329,8 @@ class DocumentIngestionPipeline:
 
         # ── 2. Selective vision: only if OCR output suggests tables exist ──
         if (
-            self.config.use_vision_for_scanned_pages
+            self._vision_enabled
+            and self.config.use_vision_for_scanned_pages
             and ocr_text
             and self._text_likely_has_table(ocr_text)
         ):
@@ -394,7 +405,7 @@ class DocumentIngestionPipeline:
             return _Replacement(token=token, markdown="")
 
         # ── 1. Vision-based table extraction (preserves row/column structure) ──
-        if self.config.use_vision_for_tables:
+        if self._vision_enabled and self.config.use_vision_for_tables:
             try:
                 async with self._vision_semaphore:
                     table_md = await asyncio.to_thread(

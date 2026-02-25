@@ -60,7 +60,7 @@ def register_document_ingest_tool(mcp: FastMCP) -> None:
             config=config,
             parser=DoclingAdapter(config=config),
             ocr_engine=SelectiveOCREngine(confidence_threshold=ocr_confidence_threshold),
-            vision_client=GeminiVisionClient(model=vision_model),
+            vision_client=GeminiVisionClient(model=vision_model) if config.enable_vision else None,
         )
 
         result = await pipeline.ingest_document(

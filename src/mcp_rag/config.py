@@ -21,7 +21,8 @@ class IngestionConfig:
     images_scale: float = 0.5          # Docling page-image scale (lower = less RAM)
     page_batch_size: int = 2           # Docling internal pages-per-stage batch
     # ── Vision-based extraction (table & page structure) ─────
-    use_vision_for_tables: bool = True       # use Gemini to extract table markdown (preserves structure)
-    use_vision_for_scanned_pages: bool = True  # use Gemini for full-page structured markdown on scanned pages
+    enable_vision: bool = False                # master switch – set True when a vision backend is available
+    use_vision_for_tables: bool = False        # use vision to extract table markdown (preserves structure)
+    use_vision_for_scanned_pages: bool = False # use vision for full-page structured markdown on scanned pages
     # ── Parallelism ──────────────────────────────────────────
     page_concurrency: int = 4              # max pages processed in parallel per chunk
